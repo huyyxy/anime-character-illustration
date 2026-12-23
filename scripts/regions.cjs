@@ -191,6 +191,8 @@ async function main(){
 
 if (mode === 'canvas') return objects.canvas(src,config,folder)
 if (plan.version !== undefined && ![1,2].includes(plan.version)) throw Error('Unknown plan version')
+if (!v2 && commercial && mode !== 'verify')
+  throw Error('不支持：新商业精修须使用第 2 版计划和指定模型委派。')
 if (!v2 && (mode === 'verify-round' || plan.objects || plan.previous ||
     regions?.some(r => r.targets || r.registration !== undefined)))
   throw Error('Object plans require version: 2')

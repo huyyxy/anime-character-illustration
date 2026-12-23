@@ -124,6 +124,24 @@ async function overview(state, ids) {
   await sharp({create:layout}).composite(tiles).png().toFile(path.join(state.job, 'proof.png'))
 }
 
+async function retainedViews(state, pixels, targets) {
+  const items = targets.filter(item => state.plan.commercial && item.layer === 'keep' &&
+    ['S', 'A'].includes(item.priority))
+  if (items.length) fs.mkdirSync(path.join(state.job, 'retained'))
+  const views = []
+  for (const {id, box} of items) {
+    const area = withMargin(box, state.width, state.height)
+    const [, , width, height] = area
+    const file = 'retained/' + id + '.png'
+    const destination = path.join(state.job, file)
+    await image(extract(pixels, state.width, area), width, height).png().toFile(destination)
+    const sha256 = hash(destination)
+    state.record.hashes[file] = sha256
+    views.push({id, file, area, sha256})
+  }
+  return views
+}
+
 async function finish(state, pixels) {
   const {width, height, job, plan, history, objects, record} = state
   // Claim the destination before writing any output, even when two jobs race.
@@ -149,8 +167,9 @@ async function finish(state, pixels) {
   await overview(state, ids)
   const recheck = targets.filter(item => plan.regions.some(region =>
     !region.targets.includes(item.id) && intersects(region.box, item.box))).map(item => item.id)
-  const metrics = {reviewVersion:2, width, height, commercial:plan.commercial, objects:targets,
-    edits:ids.map(id => history.get(id)), pending:[...pending], recheck}
+  const views = await retainedViews(state, pixels, targets)
+  const metrics = {reviewVersion:plan.commercial ? 4 : 3, width, height, commercial:plan.commercial, objects:targets,
+    edits:ids.map(id => history.get(id)), pending:[...pending], recheck, retainedViews:views}
   save(path.join(job, 'metrics.json'), metrics)
   for (const name of files) record.hashes[name] = hash(path.join(job, name))
   save(path.join(job, 'checksums.json'), record)

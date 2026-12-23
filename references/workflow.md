@@ -1,5 +1,9 @@
 # 目标画布、分轮合成与交付
 
+## 0. 确认委派能力
+
+商业精修在首次生图或编辑前执行[指定模型委派](delegation.md)，先创建首轮工作目录并完成 `experts.json` 的两档实调预检。普通步骤由用户当前模型负责。权限缺失明确回复「不支持」并停止。每轮复用下面的命令时替换为当轮计划、源图和工作目录。
+
 ## 1. 工作画布
 
 在独立工作目录保存母版 source.png。随附脚本处理朝向正确、无透明通道的 sRGB 彩图或以 RGB 存储的黑白作品。需要 Node.js 和 sharp，已用 Node 26 与 sharp 0.35.6 验证。工作目录无法解析 sharp 时在此处运行 `npm install --no-save sharp@0.35.6`。将 SKILL_DIR 设为本技能目录的绝对路径。
@@ -8,11 +12,11 @@
 node "$SKILL_DIR/scripts/regions.cjs" canvas source.png 7680 canvas.png
 ```
 
-数字是目标长边，按用户尺寸或约定替换，保持原尺寸用 original。只等比重采样一次，记录实际输入和输出像素，核对比例、方向与用途。以下坐标一律使用 canvas.png 的原生像素。新作与整幅精修都用第 2 版计划并设 commercial 为 true，局部限定可为 false。
+数字是目标长边，按用户尺寸或约定替换，保持原尺寸用 original。只等比重采样一次，记录实际输入和输出像素，核对比例、方向与用途。以下坐标一律使用 canvas.png 的原生像素。新作、整幅精修与专业局部重绘都用第 2 版计划并设 commercial 为 true。普通非商业操作才可设 false，禁止用它跳过指定委派。
 
 ## 2. 登记物件和当轮取景
 
-先按[物件识别](object-analysis.md)和[分层重绘](refinement.md)确定检查清单与本轮修改范围。新计划使用 `version: 2`。以下字段描述文件结构，内容只填当前任务的真实观察。
+由中档按[物件识别](object-analysis.md)和[分层重绘](refinement.md)确定检查清单与本轮修改范围。复杂结构和疑难返工先取得高档决定。主模型将委派结果写入当轮 `experts.json`，把本轮必修 ID 落实到各裁片。新计划使用 `version: 2`。以下字段描述文件结构，内容只填当前任务的真实观察。
 
 | 位置 | 必填字段 | 按需字段 |
 |---|---|---|
@@ -42,13 +46,19 @@ node "$SKILL_DIR/scripts/regions.cjs" canvas source.png 7680 canvas.png
 node "$SKILL_DIR/scripts/regions.cjs" crop canvas.png plan.json job01
 ```
 
-先看每张 job01/crop-ID.png。将其明确作为图像编辑输入，保留每次工具返回原件，把通过初选的文件复制到 job01/edit-ID.png。宽高比相对误差超过 2.5% 时脚本拒绝合成。取景漂移即使比例一致也需纠正。目视比对明度色温，出现明显差异先返修。收到返回图后才确定配准参数时，另存计划，在新目录重新执行 crop，核对源图和真实裁片未变后复用原始返回。禁止用插值、滤镜或复制替代绘制。
+由中档逐张看 job01/crop-ID.png 并设计重绘提示词，主模型将原文写入 `experts.json` 的 `prompts.byRegion`，在图像编辑前执行
+
+```sh
+node "$SKILL_DIR/scripts/experts.cjs" prompts job01 plan.json
+```
+
+主模型将真实裁片明确作为图像编辑输入，保留每次工具返回原件，把通过初选的文件复制到 job01/edit-ID.png。宽高比相对误差超过 2.5% 时脚本拒绝合成。取景漂移即使比例一致也需纠正。目视比对明度色温，出现明显差异先返修。收到返回图后才确定配准参数时，另存计划，在新目录重新执行 crop，核对源图和真实裁片未变后复用原始返回。禁止用插值、滤镜或复制替代绘制。
 
 ```sh
 node "$SKILL_DIR/scripts/regions.cjs" merge canvas.png plan.json job01
 ```
 
-先收起计划和修改对照，只看 preview.png 和 final.png，按[独立复审](inspection.md)记录 `scan`。再对照计划、proof.png、proofs/ID.png 和 metrics.json，在原尺寸和重点放大视图复查。proof.png 为概览，按 edits 顺序从左至右逐行排列。每个 ID 的独立对照均为原生像素，左为第一轮底图，右为本轮最终合成，保留少量周边。多轮自动重做此前每项对照。需要时另裁上轮与本轮比较。
+按[独立复审](inspection.md)分两次传图，先取得新中档代理的 `scan`，再对照计划、proof.png、proofs/ID.png 和 metrics.json，在原尺寸和重点放大视图复查。proof.png 为概览，按 edits 顺序从左至右逐行排列。每个 ID 的独立对照均为原生像素，左为第一轮底图，右为本轮最终合成，保留少量周边。多轮自动重做此前每项对照。需要时另裁上轮与本轮比较。
 
 metrics.json 含物件树、本轮及历史最新裁片参数、真实返回尺寸、物件估计采样像素、目标像素、配准参数和倍率。手动相似变换放大局部时，采样估计按编辑点距与原点距之比调低，缩小时不额外上调。belowGoal 标记 S、A 级低于 1.5 倍的情况。先评估缩紧取景或拆分子件。若画法或完整结构需要保留当前取景，须在 sampling 中写清原尺寸观察和保留依据。pending 是未完成项，recheck 指示本轮裁片与其他目标框相交，复查有无误覆盖。
 
@@ -56,15 +66,17 @@ metrics.json 含物件树、本轮及历史最新裁片参数、真实返回尺�
 
 ## 4. 验收与衔接
 
-将独立观察和逐项复查结果写入当前 job 的 `review.json`。新合成的 `metrics.json` 自动带 `reviewVersion: 2`，计划仍用第 2 版。脚本验证字段、申报的数量、待办状态与文件一致性，图像是否正确仍要目视判断。
+将独立观察和逐项复查结果写入当前 job 的 `review.json`。新商业合成的 `metrics.json` 自动带 `reviewVersion: 4`，计划仍用第 2 版。脚本验证字段、申报的数量、待办状态与文件一致性，图像是否正确仍要目视判断。
 
 ### 每轮的 review.json
 
 | 位置 | 内容 |
 |---|---|
 | 顶层 | `scan` 记录隐藏计划后看到的视线顺序、最弱或过强处及取舍。`overview` 记录本轮合成结论。`pass` 表示本轮目标是否通过。 |
+| `experts` | `round` 为每轮独立中档复审，`final` 为高档商业终审。按[记录格式](delegation.md)分别绑定所审合成图的摘要。 |
 | `regions` | 按本轮裁片 ID 索引。每项填 `editSource` 原始返回路径或工具标识、`detail`、`boundary`、`pass`。 |
 | `objects` | 按物件 ID 索引。本轮目标逐项填 `detail`、`boundary`、`pass`。`belowGoal` 的物件另填 `sampling`，说明取景权衡与实看结果。 |
+| 商业精修 S/A 级 `keep` 物件 | 打开本轮 `metrics.retainedViews` 对应的原尺寸 PNG。实际看图后，在该物件记录中填 `nativeView: {"file":"retained/<id>.png","sha256":"<该图摘要>"}`。用 `detail` 描述裁片上可定位的特征或接触，用 `boundary` 写邻接关系，用 `keepReason` 写保留此处理的依据。阶段记录中一旦声明该项通过，或做终验时，均须提供这份证据。 |
 | `objects` 中的交叠项 | `metrics.recheck` 每个 ID 都要记录本轮 `boundary`。仅作相邻检查的项在阶段验收时可只填此字段。 |
 | 物件验收项的 `structure` | 对本轮要验收且已登记结构的物件，按相同 ID 填 `trace` 写明走向、端点、遮挡或连接证据，`consistent` 记录是否成立。声明 `expected` 时另填同口径实际整数 `observed`，不一致无法通过。 |
 | 顶层 `issues` | 必填数组。新发现且需继续修的问题按目标 ID 合并，每个 ID 填一个对象，`id` 为要修的目标 ID，`detail` 写具体缺陷。没有新增未决问题时填 `[]`，已在 `metrics.pending` 的无需重复。 |
@@ -96,22 +108,24 @@ node "$SKILL_DIR/scripts/regions.cjs" merge job01/final.png plan02.json job02
 
 ## 5. 终验与交付
 
+脚本可检查原尺寸裁片与合成记录是否一致，以及复审记录引用了哪张图。实际打开裁片并作美术判断由复审者完成。任何重要区域还未看清时，应继续复核；若存在可定位的问题，按上节登记并返修。
+
 末轮 `regions` 覆盖本轮裁片，`objects` 按上表覆盖全链所有 ID，含前轮完成、低采样及保留项。保留项必须根据最新文件写原尺寸观察和相邻保护结果，直接复用计划 `reason` 会被拒绝。终验要求 `pending` 和 `issues` 均为空。另填以下顶层字段。
 
 - `zoom` 对象的 `thumbnail`、`half`、`native`、`double` 逐项记录实际观察。
 - 商业精修另填 `art` 对象的 `candidate`、`performance`、`interaction`、`materials`、`light`、`outsidePlan`、`finalComparison` 和 `pass`。不适用的项目写可见依据和替代检查。
 
-仅对无待办且已完成目视复审的版本执行下列命令。若只有一轮，用 canvas.png、plan.json 和 job01 替换下面的输入。交付目标必须为新目录且父目录存在。
+高档代理直接看图并作商业终审。主模型仅对无待办、复审和终审都通过的版本执行下列命令。若只有一轮，用 canvas.png、plan.json 和 job01 替换下面的输入。交付目标必须为新目录且父目录存在。
 
 ```sh
 node "$SKILL_DIR/scripts/regions.cjs" verify job01/final.png plan02.json job02
 node "$SKILL_DIR/scripts/deliver.cjs" job01/final.png plan02.json job02 ../outputs/illustration
 ```
 
-deliver 再次执行终验并一起导出 final.png、proof.png 与 proofs/ 中的逐件对照。跨轮检查输入、计划、裁片、返回图、前轮验收、成图和对照的一致性。勿改写已被下一轮引用的文件。交付时让用户能找到逐项对照，按需说明 ID 与物件的对应关系。
+deliver 再次执行终验并一起导出 final.png、proof.png 与 proofs/ 中的逐件对照。跨轮检查输入、计划、裁片、返回图、前轮验收、成图和对照的一致性。勿改写已被下一轮引用的文件。新版商业精修同时导出 S/A 保留项的原尺寸检查图与保留依据。交付时让用户能找到逐项对照和保留依据，按需说明 ID 与物件的对应关系。
 
 ## 兼容与限制
 
-已有第 2 版合成记录缺少 `reviewVersion` 时，按旧验收格式复验并提示旧格式。重新合成或继续下一轮按新要求验收。旧作无版本号或版本 1 的计划可按原参数复验导出，旧版 [example.json](example.json) 仅供复现旧坐标和倍率。不可用旧流程代替新任务验收。继续精修已交付旧作时，用指定成图建立新画布。
+旧商业合成的 `reviewVersion` 缺失、为 2 或 3 时按原规则复验并标明旧格式，不能声称经过新版专业委派。重新合成或继续下一轮按新要求验收。旧作无版本号或版本 1 的计划可按原参数复验导出，旧版 [example.json](example.json) 仅供复现旧坐标和倍率。不可用旧流程代替新任务验收。继续精修已交付旧作时，用指定成图建立新画布。
 
-透明度、色彩空间或工具环境确实导致脚本不可用时，采用保留原始特性的等效流程，保留相同的真实裁片、原件、配准、蒙版、倍率、逐项对照和复审证据并说明替代方式。验证失败先排查返工，不换流程绕过。未通过的按主文标注实际完成范围。
+透明度、色彩空间或工具环境确实导致图像脚本不可用时，采用保留原始特性的等效流程，保留相同的真实裁片、原件、配准、蒙版、倍率、逐项对照和复审证据并说明替代方式。等效处理仍须按指定模型完成全部专业步骤。验证失败先排查返工，不换流程绕过。未通过的按主文标注实际完成范围。

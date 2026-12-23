@@ -3,6 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const {createHash} = require('node:crypto')
 const sharp = require(require.resolve('sharp', {paths: [process.cwd(), __dirname]}))
+const experts = require('./experts.cjs')
 
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'))
 const save = (file, data) => fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', {flag: 'wx'})
@@ -122,7 +123,10 @@ function readRound(job, final, seen = new Set()) {
   const plan = read(path.resolve(dir, record.plan))
   const metrics = read(path.join(dir, 'metrics.json'))
   const review = read(path.join(dir, 'review.json'))
-  checkReview(plan, metrics, review, final)
+  if (![undefined, 2, 3, 4].includes(metrics.reviewVersion))
+    throw Error('Unknown review format: ' + metrics.reviewVersion)
+  checkReview(plan, metrics, review, record, final)
+  if (metrics.reviewVersion === 4) experts.checkReview(dir, plan, review, record.hashes, final)
   if (record.previous) readRound(path.resolve(dir, record.previous), false, seen)
   return {record, metrics, review}
 }
@@ -144,7 +148,7 @@ function prepare(src, config, job, plan, width, height) {
     base = path.resolve(previous, record.base)
     objects = new Map(metrics.objects.map(item => [item.id, item]))
     history = new Map(metrics.edits.map(item => [item.id, item]))
-    if (metrics.reviewVersion === 2) {
+    if (metrics.reviewVersion >= 2) {
       for (const id of metrics.pending) followUp.add(id)
       for (const issue of review.issues) followUp.add(issue.id)
     }
@@ -174,6 +178,10 @@ function prepare(src, config, job, plan, width, height) {
   validateAssignments(plan.regions, objects, accepted, width, height)
   for (const region of plan.regions) for (const id of region.targets) followUp.delete(id)
   const inputs = [src, config, base]
+  if (plan.commercial) {
+    experts.checkPlan(experts.preflight(job), plan)
+    inputs.push(path.join(job, 'experts.json'))
+  }
   if (previous) inputs.push(path.join(previous, 'checksums.json'), path.join(previous, 'review.json'))
   for (const {id} of plan.regions) inputs.push(path.join(job, 'crop-'+id+'.png'), path.join(job, 'edit-'+id+'.png'))
   const record = {
@@ -184,6 +192,7 @@ function prepare(src, config, job, plan, width, height) {
 }
 
 function snapshot(state) {
+  if (state.plan.commercial) experts.checkPrompts(experts.preflight(state.job), state.plan)
   const files = ['metrics.json', 'preview.png', 'proof.png', 'final.png',
     ...Array.from(state.history.keys(), id => 'proofs/'+id+'.png')]
   for (const file of files) {
@@ -203,9 +212,11 @@ async function verify(src, config, job, final) {
       actual.width !== metrics.width || actual.height !== metrics.height)
     throw Error('Final dimensions differ from the working canvas')
   const open = new Set(metrics.pending)
-  if (metrics.reviewVersion === 2) for (const issue of review.issues) open.add(issue.id)
-  const label = metrics.reviewVersion === 2 ? '' : 'Legacy review format. '
-  console.log(label + (final ? 'Final object proofs and reviews verified' : 'Round verified. Pending: ' + [...open].join(', ')))
+  if (metrics.reviewVersion >= 2) for (const issue of review.issues) open.add(issue.id)
+  let label = ''
+  if ((metrics.reviewVersion ?? 0) < 3) label = 'Legacy review format (no bound native keep views). '
+  else if (metrics.commercial && metrics.reviewVersion === 3) label = 'Legacy review format (no specialist verification). '
+  console.log(label + (final ? 'Files and review records verified.' : 'Round records verified. Pending: ' + [...open].join(', ')))
 }
 
 function checkScan(metrics, review, current, final) {
@@ -253,7 +264,30 @@ function checkEvidence(item, row) {
     throw Error('Count mismatch for ' + item.id + ': expected ' + expected + ', observed ' + result.observed)
 }
 
-function checkReview(plan, metrics, review, final) {
+// Look up the evidence by object so a review pasted from another crop or
+// from an earlier round with changed pixels cannot certify this decision.
+function retainedEvidence(metrics, record) {
+  const views = new Map()
+  if ((metrics.reviewVersion ?? 0) < 3) return views
+  const expected = metrics.objects.filter(item =>
+    metrics.commercial && item.layer === 'keep' && ['S','A'].includes(item.priority))
+  if (!Array.isArray(metrics.retainedViews) || metrics.retainedViews.length !== expected.length)
+    throw Error('Missing or extra native keep views for this composite')
+  const entries = new Map(metrics.retainedViews.map(view => [view.id, view]))
+  for (const item of expected) {
+    const view = entries.get(item.id)
+    const file = 'retained/' + item.id + '.png'
+    if (view?.file !== file || !filled(view.sha256) || record.hashes[file] !== view.sha256 ||
+        !rect(view.area) || !contains([0,0,metrics.width,metrics.height], view.area) ||
+        !contains(view.area, item.box))
+      throw Error('Invalid native keep evidence: ' + item.id)
+    views.set(item.id, view)
+  }
+  return views
+}
+
+function checkReview(plan, metrics, review, record, final) {
+  const views = retainedEvidence(metrics, record)
   if (review.pass !== true || !filled(review.overview)) throw Error('Overall review incomplete')
   const current = new Set()
   for (const region of plan.regions) {
@@ -263,7 +297,7 @@ function checkReview(plan, metrics, review, final) {
     for (const id of region.targets) current.add(id)
   }
   // Only new merges bind the extra review requirements in their hashed metrics.
-  const strict = metrics.reviewVersion === 2
+  const strict = metrics.reviewVersion >= 2
   if (strict) checkScan(metrics, review, current, final)
   if (final && metrics.pending.length) throw Error('Unfinished objects: ' + metrics.pending.join(', '))
   const edits = new Map(metrics.edits.map(edit => [edit.id, edit]))
@@ -273,6 +307,10 @@ function checkReview(plan, metrics, review, final) {
     if (row?.pass !== true || !filled(row.detail) || !filled(row.boundary))
       throw Error('Object review incomplete: ' + item.id)
     if (strict) checkEvidence(item, row)
+    const view = views.get(item.id)
+    if (view && (row.nativeView?.file !== view.file || row.nativeView?.sha256 !== view.sha256 ||
+        !filled(row.keepReason)))
+      throw Error('Review the current native keep view and record the reason to retain: ' + item.id)
     if (edits.get(item.id)?.belowGoal && !filled(row.sampling))
       throw Error('Review undersampled object or recrop: ' + item.id)
   }
