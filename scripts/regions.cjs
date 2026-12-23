@@ -37,7 +37,29 @@ dx[k]=(u[k]*2+u[l]+u[r]+u[t]+u[b])/6;dy[k]=(v[k]*2+v[l]+v[r]+v[t]+v[b])/6
 return {dx,dy,nx}}
 function sample(buf,o,s,t,x,y){return (buf[o]*(1-x)+buf[o+s]*x)*(1-y)+(buf[o+t]*(1-x)+buf[o+t+s]*x)*y}
 
-async function createMask(region, canvasWidth, canvasHeight) {
+// Both point pairs use local pixel centres, after resizing the edit to the crop.
+// Inverse sampling maps a destination in the crop to the corresponding edit pixel.
+function fixedAlignment({id, box:[,,w,h], registration: reg = 'auto'}) {
+  if (reg === 'auto') return null
+  if (reg === 'none') return {x:x=>x, y:(_,y)=>y}
+  const pair = points => Array.isArray(points) && points.length === 2 &&
+    points.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite) &&
+      p[0] >= 0 && p[0] <= w-1 && p[1] >= 0 && p[1] <= h-1)
+  if (reg?.mode !== 'similarity' || !pair(reg.crop) || !pair(reg.edit))
+    throw Error('Expected auto, none or similarity with two local crop and edit points: '+id)
+  const [[x0,y0],[x1,y1]] = reg.crop, [[u0,v0],[u1,v1]] = reg.edit
+  const dx=x1-x0, dy=y1-y0, du=u1-u0, dv=v1-v0
+  const norm=dx*dx+dy*dy
+  if (norm < 1 || du*du+dv*dv < 1) throw Error('Separate anchors by at least one pixel: '+id)
+  const a=(dx*du+dy*dv)/norm, b=(dx*dv-dy*du)/norm
+  return {
+    sampling: Math.min(1, Math.hypot(a,b)),
+    x:(x,y)=>u0+a*(x-x0)-b*(y-y0),
+    y:(x,y)=>v0+b*(x-x0)+a*(y-y0)
+  }
+}
+
+async function createMask(region, canvasWidth, canvasHeight, fixed) {
   const {box:[left,top,width,height], polygon, blur=6} = region
   const outline = polygon ?? [[left,top],[left+width,top],[left+width,top+height],[left,top+height]]
   const points = outline.map(point => point.join(',')).join(' ')
@@ -55,6 +77,11 @@ async function createMask(region, canvasWidth, canvasHeight) {
           top+height < canvasHeight ? height-y : Infinity)
         const index = y*width+x
         mask[index] = Math.round(mask[index]*clip((edge-1)/10,0,1))
+        if (fixed && mask[index]) {
+          const u = fixed.x(x,y), v = fixed.y(x,y)
+          if (u < -1e-6 || v < -1e-6 || u > width-1+1e-6 || v > height-1+1e-6)
+            throw Error('Alignment maps the feathered mask outside the edit. Widen crop or revise anchors: '+region.id)
+        }
       }
     }
   }
@@ -67,7 +94,7 @@ async function cropRegions(state) {
     const output = file('crop-'+region.id)
     if (fs.existsSync(output)) throw Error('Already exists '+output)
     if (state) {
-      const mask = await createMask(region,state.width,state.height)
+      const mask = await createMask(region,state.width,state.height,fixedAlignment(region))
       proofs.checkCoverage(state,region,mask)
       console.log('Crop', region.id, region.box)
     }
@@ -96,10 +123,14 @@ async function blendRegion(region, state, pixels, canvasWidth, canvasHeight, sca
   const gridScale = state ? Math.min(1,1024/Math.max(width,height)) : 1
   const gridWidth = Math.max(2,Math.round(width*gridScale))
   const gridHeight = Math.max(2,Math.round(height*gridScale))
-  const reference = gridScale < 1 ? await raw(cropFile,gridWidth,gridHeight) : original
-  const reducedEdit = await raw(editFile,gridWidth,gridHeight)
-  const {dx,dy,nx} = registration(lum(reference),lum(reducedEdit),gridWidth,gridHeight)
-  const mask = await createMask(region,canvasWidth,canvasHeight)
+  const fixed = fixedAlignment(region)
+  let grid
+  if (!fixed) {
+    const reference = gridScale < 1 ? await raw(cropFile,gridWidth,gridHeight) : original
+    const reducedEdit = await raw(editFile,gridWidth,gridHeight)
+    grid = registration(lum(reference),lum(reducedEdit),gridWidth,gridHeight)
+  }
+  const mask = await createMask(region,canvasWidth,canvasHeight,fixed)
   const targets = state ? proofs.capture(state,region,pixels) : []
   const views = proof.filter(([x,y,w,h]) => x < left+width && x+w > left && y < top+height && y+h > top)
   const outputWidth = width*scale
@@ -122,19 +153,27 @@ async function blendRegion(region, state, pixels, canvasWidth, canvasHeight, sca
         alpha *= clip((edge-1)/10,0,1)
       }
       if (alpha < .001) continue
-      const gx = localX*(gridWidth/width)/4
-      const gy = localY*(gridHeight/height)/4
-      const offset = Math.floor(gy)*nx+Math.floor(gx)
-      const strength = scale*clip(1.2-alpha,.08,1)
-      const shiftX = strength*(width/gridWidth)*sample(dx,offset,1,nx,gx%1,gy%1)
-      const shiftY = strength*(height/gridHeight)*sample(dy,offset,1,nx,gx%1,gy%1)
-      const px = clip(x+shiftX,0,outputWidth-1.001)
-      const py = clip(y+shiftY,0,outputHeight-1.001)
-      const input = (Math.floor(py)*outputWidth+Math.floor(px))*3
+      let px, py
+      if (fixed) {
+        px = clip(fixed.x(x,y),0,outputWidth-1)
+        py = clip(fixed.y(x,y),0,outputHeight-1)
+      } else {
+        const {dx,dy,nx} = grid
+        const gx = localX*(gridWidth/width)/4
+        const gy = localY*(gridHeight/height)/4
+        const offset = Math.floor(gy)*nx+Math.floor(gx)
+        const strength = scale*clip(1.2-alpha,.08,1)
+        const shiftX = strength*(width/gridWidth)*sample(dx,offset,1,nx,gx%1,gy%1)
+        const shiftY = strength*(height/gridHeight)*sample(dy,offset,1,nx,gx%1,gy%1)
+        px = clip(x+shiftX,0,outputWidth-1.001)
+        py = clip(y+shiftY,0,outputHeight-1.001)
+      }
+      const ix = Math.min(Math.floor(px),outputWidth-2), iy = Math.min(Math.floor(py),outputHeight-2)
+      const input = (iy*outputWidth+ix)*3
       const output = ((top*scale+y)*canvasWidth*scale+left*scale+x)*3
       for (let channel=0; channel<3; channel++) {
         const old = pixels[output+channel]
-        const next = sample(edit,input+channel,3,outputWidth*3,px%1,py%1)
+        const next = sample(edit,input+channel,3,outputWidth*3,px-ix,py-iy)
         pixels[output+channel] = Math.round(old*(1-alpha)+alpha*next)
         if (!state && !visible && pixels[output+channel] !== old) {
           visible = views.some(([a,b,w,h]) => left+localX >= a && left+localX < a+w &&
@@ -143,7 +182,7 @@ async function blendRegion(region, state, pixels, canvasWidth, canvasHeight, sca
       }
     }
   }
-  if (state) proofs.measure(state,region,meta,pixels,mask,targets)
+  if (state) proofs.measure(state,region,meta,pixels,mask,targets,fixed?.sampling)
   else if (!visible) throw Error('No changed pixels in proof: '+id)
   console.log(id)
 }
@@ -152,7 +191,8 @@ async function main(){
 
 if (mode === 'canvas') return objects.canvas(src,config,folder)
 if (plan.version !== undefined && ![1,2].includes(plan.version)) throw Error('Unknown plan version')
-if (!v2 && (mode === 'verify-round' || plan.objects || plan.previous || regions?.some(r => r.targets)))
+if (!v2 && (mode === 'verify-round' || plan.objects || plan.previous ||
+    regions?.some(r => r.targets || r.registration !== undefined)))
   throw Error('Object plans require version: 2')
 if (v2 && (mode === 'verify' || mode === 'verify-round'))
   return objects.verify(src,config,folder,mode === 'verify')

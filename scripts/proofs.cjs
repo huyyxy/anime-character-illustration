@@ -45,10 +45,11 @@ function checkCoverage(state, region, mask) {
   }
 }
 
-function measure(state, region, meta, pixels, mask, targets) {
+function measure(state, region, meta, pixels, mask, targets, sampling=1) {
   const [left, top, width, height] = region.box
-  const scaleX = meta.width / width
-  const scaleY = meta.height / height
+  // A magnified patch has fewer samples. Shrinking cannot restore lost detail.
+  const scaleX = meta.width / width * sampling
+  const scaleY = meta.height / height * sampling
   for (const {object, focus, before} of targets) {
     const [x,y,w,h] = focus
     const after = extract(pixels, state.width, focus)
@@ -67,6 +68,7 @@ function measure(state, region, meta, pixels, mask, targets) {
     const belowGoal = ['S','A'].includes(object.priority) && ratio < 1.5
     const metric = {
       id: object.id, region: region.id, crop: region.box, returned: [meta.width, meta.height],
+      registration: region.registration ?? 'auto',
       outputPixels: object.box.slice(2), estimatedPixels: [Math.round(object.box[2]*scaleX), Math.round(object.box[3]*scaleY)],
       ratio: Number(ratio.toFixed(3)), belowGoal, maskCorePixels: core, changedCorePixels: delta
     }
@@ -131,12 +133,13 @@ async function finish(state, pixels) {
   await final.clone().resize({width:1220,withoutEnlargement:true}).png().toFile(path.join(job, 'preview.png'))
   await final.png().toFile(path.join(job, 'final.png'))
   const files = ['metrics.json', 'preview.png', 'proof.png', 'final.png']
-  const pending = []
+  // An earlier edit is not evidence that a later problem was repaired.
+  const pending = new Set(state.followUp)
   const targets = Array.from(objects.values())
   for (const item of targets) {
     const edit = history.get(item.id)
     if (!edit) {
-      if (item.layer !== 'keep') pending.push(item.id)
+      if (item.layer !== 'keep') pending.add(item.id)
       continue
     }
     edit.proofArea = await comparison(state, base, pixels, item)
@@ -146,12 +149,12 @@ async function finish(state, pixels) {
   await overview(state, ids)
   const recheck = targets.filter(item => plan.regions.some(region =>
     !region.targets.includes(item.id) && intersects(region.box, item.box))).map(item => item.id)
-  const metrics = {width, height, commercial:plan.commercial, objects:targets,
-    edits:ids.map(id => history.get(id)), pending, recheck}
+  const metrics = {reviewVersion:2, width, height, commercial:plan.commercial, objects:targets,
+    edits:ids.map(id => history.get(id)), pending:[...pending], recheck}
   save(path.join(job, 'metrics.json'), metrics)
   for (const name of files) record.hashes[name] = hash(path.join(job, name))
   save(path.join(job, 'checksums.json'), record)
-  console.log('Pending:', pending, 'Check adjacent or overlapping objects:', recheck)
+  console.log('Pending:', metrics.pending, 'Check adjacent or overlapping objects:', recheck)
 }
 
 module.exports = {capture, measure, finish, checkCoverage}

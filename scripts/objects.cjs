@@ -13,6 +13,7 @@ const rect = box => Array.isArray(box) && box.length === 4 && box.every(Number.i
 const contains = ([x,y,w,h], [a,b,c,d]) => a >= x && b >= y && a+c <= x+w && b+d <= y+h
 const intersects = ([x,y,w,h], [a,b,c,d]) => x < a+c && a < x+w && y < b+d && b < y+h
 const relative = (dir, file) => path.relative(path.resolve(dir), path.resolve(file))
+const normalized = text => text.normalize('NFKC').replace(/[\s\p{P}]+/gu, '')
 
 async function canvas(source, size, out) {
   const image = sharp(source)
@@ -29,7 +30,7 @@ async function canvas(source, size, out) {
 function validateObjects(objects, bounds) {
   const fileNames = new Set()
   for (const item of objects.values()) {
-    const {id, box, focus, parent, priority, layer, reason} = item
+    const {id, box, focus, parent, priority, layer, reason, structure} = item
     if (!identifier(id) || !['S','A','B','C'].includes(priority) ||
         !['structure','object','detail','keep'].includes(layer) || !filled(reason))
       throw Error('Object needs id, priority, layer and reason: ' + id)
@@ -39,6 +40,13 @@ function validateObjects(objects, bounds) {
       throw Error('Object outside canvas: ' + id)
     if (focus !== undefined && (!rect(focus) || focus[2] < 2 || focus[3] < 2 || !contains(box, focus)))
       throw Error('Focus must be inside object: ' + id)
+    if (structure !== undefined) {
+      if (!filled(structure?.rule) || !filled(structure.basis))
+        throw Error('Structure needs a testable rule and its basis: ' + id)
+      if (structure.expected !== undefined &&
+          (!Number.isSafeInteger(structure.expected) || structure.expected < 0))
+        throw Error('Expected count must be a non-negative integer: ' + id)
+    }
     const visited = new Set([id])
     let ancestor = parent
     while (ancestor !== undefined) {
@@ -62,7 +70,7 @@ function paddedBox(items, padding, width, height) {
   return [x, y, Math.min(width,right+dx)-x, Math.min(height,bottom+dy)-y]
 }
 
-function validateAssignments(regions, objects, history, width, height) {
+function validateAssignments(regions, objects, accepted, width, height) {
   const assigned = new Set()
   for (const region of regions) {
     const {id, targets, polygon, goal, anchors, protect, padding} = region
@@ -94,7 +102,7 @@ function validateAssignments(regions, objects, history, width, height) {
     while (ancestor !== undefined) {
       if (assigned.has(ancestor)) throw Error('Crop the child from the accepted parent in a later round: ' + target)
       const parent = objects.get(ancestor)
-      if (parent.layer !== 'keep' && !history.has(ancestor)) throw Error('Accept the pending parent first: ' + ancestor)
+      if (parent.layer !== 'keep' && !accepted.has(ancestor)) throw Error('Accept the pending parent first: ' + ancestor)
       ancestor = parent.parent
     }
   }
@@ -116,7 +124,7 @@ function readRound(job, final, seen = new Set()) {
   const review = read(path.join(dir, 'review.json'))
   checkReview(plan, metrics, review, final)
   if (record.previous) readRound(path.resolve(dir, record.previous), false, seen)
-  return {record, metrics}
+  return {record, metrics, review}
 }
 
 function prepare(src, config, job, plan, width, height) {
@@ -128,13 +136,18 @@ function prepare(src, config, job, plan, width, height) {
   let base = src
   let objects = new Map()
   let history = new Map()
+  const followUp = new Set()
   if (previous) {
-    const {metrics, record} = readRound(previous, false)
+    const {metrics, record, review} = readRound(previous, false)
     if (hash(src) !== record.hashes['final.png']) throw Error('Use the previous accepted final.png as input')
     if (metrics.commercial !== plan.commercial) throw Error('Keep the original scope across rounds')
     base = path.resolve(previous, record.base)
     objects = new Map(metrics.objects.map(item => [item.id, item]))
     history = new Map(metrics.edits.map(item => [item.id, item]))
+    if (metrics.reviewVersion === 2) {
+      for (const id of metrics.pending) followUp.add(id)
+      for (const issue of review.issues) followUp.add(issue.id)
+    }
   }
   const additions = new Set()
   for (const item of plan.objects ?? []) {
@@ -142,11 +155,24 @@ function prepare(src, config, job, plan, width, height) {
     const old = objects.get(item.id)
     if (old && (history.has(item.id) || (old.layer !== 'keep' && item.layer === 'keep')))
       throw Error('Keep earlier edits and pending targets. Use a new child ID for a new detail: ' + item.id)
+    // Retain the agreed constraint when promoting or relocating the same target.
+    if (old?.structure) {
+      if (item.structure !== undefined && ['rule','basis','expected'].some(
+        key => old.structure[key] !== item.structure?.[key]))
+        throw Error('Keep the original structure requirement: ' + item.id)
+      item.structure = old.structure
+    }
     additions.add(item.id)
     objects.set(item.id, item)
   }
   validateObjects(objects, [0,0,width,height])
-  validateAssignments(plan.regions, objects, history, width, height)
+  for (const id of followUp) {
+    if (!objects.has(id) || objects.get(id).layer === 'keep')
+      throw Error('Register unresolved issue as a repair target: ' + id)
+  }
+  const accepted = new Set([...history.keys()].filter(id => !followUp.has(id)))
+  validateAssignments(plan.regions, objects, accepted, width, height)
+  for (const region of plan.regions) for (const id of region.targets) followUp.delete(id)
   const inputs = [src, config, base]
   if (previous) inputs.push(path.join(previous, 'checksums.json'), path.join(previous, 'review.json'))
   for (const {id} of plan.regions) inputs.push(path.join(job, 'crop-'+id+'.png'), path.join(job, 'edit-'+id+'.png'))
@@ -154,7 +180,7 @@ function prepare(src, config, job, plan, width, height) {
     version: 2, source: relative(job, src), plan: relative(job, config),
     base: relative(job, base), previous: previous && relative(job, previous), hashes: {}
   }
-  return {objects, history, base, inputs, record, job, width, height, plan}
+  return {objects, history, followUp, base, inputs, record, job, width, height, plan}
 }
 
 function snapshot(state) {
@@ -168,7 +194,7 @@ function snapshot(state) {
 }
 
 async function verify(src, config, job, final) {
-  const {record, metrics} = readRound(job, final)
+  const {record, metrics, review} = readRound(job, final)
   if (hash(src) !== record.hashes[record.source] || hash(config) !== record.hashes[record.plan])
     throw Error('Wrong source or plan for job')
   const original = await sharp(src).metadata()
@@ -176,7 +202,55 @@ async function verify(src, config, job, final) {
   if (actual.width !== original.width || actual.height !== original.height ||
       actual.width !== metrics.width || actual.height !== metrics.height)
     throw Error('Final dimensions differ from the working canvas')
-  console.log(final ? 'Final object proofs and reviews verified' : 'Round verified. Pending: ' + metrics.pending.join(', '))
+  const open = new Set(metrics.pending)
+  if (metrics.reviewVersion === 2) for (const issue of review.issues) open.add(issue.id)
+  const label = metrics.reviewVersion === 2 ? '' : 'Legacy review format. '
+  console.log(label + (final ? 'Final object proofs and reviews verified' : 'Round verified. Pending: ' + [...open].join(', ')))
+}
+
+function checkScan(metrics, review, current, final) {
+  if (!filled(review.scan) || !Array.isArray(review.issues))
+    throw Error('Record an independent scan and an issues array for this composite')
+  const seen = new Set()
+  for (const issue of review.issues) {
+    const id = issue?.id
+    if (!identifier(id) || !filled(issue.detail) || seen.has(id))
+      throw Error('Each unresolved issue needs a unique target id and detail')
+    if (current.has(id) || review.objects?.[id]?.pass === true)
+      throw Error('Cannot accept an unresolved target: ' + id)
+    seen.add(id)
+  }
+  if (final && seen.size) throw Error('Unresolved issues: ' + [...seen].join(', '))
+  for (const id of metrics.recheck) {
+    if (!filled(review.objects?.[id]?.boundary))
+      throw Error('Inspect this overlapping object on the current composite: ' + id)
+  }
+  // A boundary-only note is allowed. An explicit failure must survive the round.
+  const pending = new Set(metrics.pending)
+  for (const item of metrics.objects) {
+    const row = review.objects?.[item.id]
+    if (!row || current.has(item.id)) continue
+    if (pending.has(item.id) && row.pass === true)
+      throw Error('Cannot accept a pending target: ' + item.id)
+    if (row.pass === true || seen.has(item.id) || pending.has(item.id)) continue
+    const observed = row.structure?.observed
+    const expected = item.structure?.expected
+    if (row.pass === false || row.structure?.consistent === false ||
+        (expected !== undefined && observed !== undefined && observed !== expected))
+      throw Error('Register the unresolved finding in issues: ' + item.id)
+  }
+}
+
+function checkEvidence(item, row) {
+  if (item.layer === 'keep' && normalized(row.detail) === normalized(item.reason))
+    throw Error('Review the retained object on the actual composite instead of copying the plan: ' + item.id)
+  if (!item.structure && row.structure === undefined) return
+  const result = row.structure
+  if (result?.consistent !== true || !filled(result.trace))
+    throw Error('Record the visible path and resolve structural conflicts: ' + item.id)
+  const expected = item.structure?.expected
+  if (expected !== undefined && result.observed !== expected)
+    throw Error('Count mismatch for ' + item.id + ': expected ' + expected + ', observed ' + result.observed)
 }
 
 function checkReview(plan, metrics, review, final) {
@@ -188,13 +262,17 @@ function checkReview(plan, metrics, review, final) {
       throw Error('Region review incomplete: ' + region.id)
     for (const id of region.targets) current.add(id)
   }
+  // Only new merges bind the extra review requirements in their hashed metrics.
+  const strict = metrics.reviewVersion === 2
+  if (strict) checkScan(metrics, review, current, final)
   if (final && metrics.pending.length) throw Error('Unfinished objects: ' + metrics.pending.join(', '))
   const edits = new Map(metrics.edits.map(edit => [edit.id, edit]))
   for (const item of metrics.objects) {
-    if (!final && !current.has(item.id)) continue
     const row = review.objects?.[item.id]
+    if (!final && !current.has(item.id) && !(strict && row?.pass === true)) continue
     if (row?.pass !== true || !filled(row.detail) || !filled(row.boundary))
       throw Error('Object review incomplete: ' + item.id)
+    if (strict) checkEvidence(item, row)
     if (edits.get(item.id)?.belowGoal && !filled(row.sampling))
       throw Error('Review undersampled object or recrop: ' + item.id)
   }
