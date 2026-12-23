@@ -1,0 +1,4 @@
+interface:
+  display_name: "动漫人物插画创作与精修"
+  short_description: "七种画风的跨题材角色插画，按物件分层高清重绘、合成与逐项验收"
+  default_prompt: "使用 $anime-character-illustration 根据我的描述或参考图创作或精修一幅人物插画。先判断信息是否足够，只把影响成图的缺项合并成简短表单。画风未定时先展示技能内固定样图，新图未给宽高比时在同一表单列出具体比例让我选。"
